@@ -76,7 +76,15 @@
  * it returns, which is what lets the same function serve a second host with a
  * different wire shape (see render-decision.ts).
  */
-import { buildEnvelope, modificationDocumentOf, outputsFor, type AcsRequestEnvelope, type Hookmap } from "./build-envelope.ts";
+import {
+  buildEnvelope,
+  invocationIdOf,
+  modificationDocumentOf,
+  outputsFor,
+  type AcsRequestEnvelope,
+  type Hookmap,
+  type HookmapHookEntry,
+} from "./build-envelope.ts";
 import type { AuditSink } from "./audit-sink.ts";
 import {
   applyFailurePosture,
@@ -442,6 +450,21 @@ function isReplaceable(location: HostOutputLocation): boolean {
   }
 }
 
+/** `invocationIdOf` as an answer that never throws, for the audit entry of a
+ * step that is already failing: a throw there loses the entry. It throws only
+ * on a `call_id` that `loadHookmap` refuses. */
+function invocationIdOrNull(
+  event: string,
+  entry: HookmapHookEntry | undefined,
+  payload: Record<string, unknown>,
+): string | null {
+  try {
+    return (entry === undefined ? undefined : invocationIdOf(event, entry, payload)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Governs one step: build the ACS request, ask the Guardian for a decision,
  * honour it, and render it -- answering any failure along the way with the
@@ -638,11 +661,13 @@ export async function governStep({
    *
    * There is one way this can throw beyond the rendering itself: a negotiated
    * fail-closed `deny` at a result gate has to withhold the output, and building
-   * the replacement that withholds it can fail (see `replacingOutput`). Exactly
-   * one route reaches that, and it is the one route where a posture is consulted
-   * before `assertOutputIsReplaceable` has run: a stage-"request" failure, i.e. a
-   * payload that does not carry what this hook's `outputs` block describes at
-   * all. That is a posture deny this host cannot carry out, and the honest
+   * the replacement that withholds it can fail (see `withheldOutput`).
+   * Exactly one route reaches that, and it is the one route where a posture is
+   * consulted before `assertOutputIsReplaceable` has run: a stage-"request"
+   * failure, i.e. a payload that does not carry what this hook's `outputs` block
+   * describes at all. When the hookmap's `withhold` has a case for this result's
+   * variant, the result is withheld in its own shape and the step is a real
+   * block. Otherwise it is a posture deny this host cannot carry out, and the honest
    * answers are a loud stop or a block that withholds nothing while claiming to.
    * It throws, and the caller turns that into a blocking stop. On a host whose
    * stop does not withhold (`resultGateStopWithholds: false`) that stop still
@@ -665,12 +690,15 @@ export async function governStep({
     envelope: AcsRequestEnvelope | undefined,
   ): GovernedStep {
     // A deny this host's stop cannot carry out: no replacement can be built
-    // for the output, and the stop delivers it anyway. The tool is read from
-    // the same `tool_name` path buildEnvelope names it by.
+    // for the output, and the stop delivers it anyway. Asked through the same
+    // build a withholding render runs, because the audit line is written
+    // before the render. The tool is read from the same `tool_name` path
+    // buildEnvelope names it by.
     const tool = entry === undefined ? undefined : resolvePath(payload, entry.tool_name);
+    const toolName = typeof tool === "string" ? tool : null;
     const unenforceable =
       !resultGateStopWithholds && outputLocation !== undefined && !isReplaceable(outputLocation)
-        ? { tool: typeof tool === "string" ? tool : null }
+        ? { tool: toolName }
         : undefined;
     const decision = applyFailurePosture({
       failure,
@@ -682,6 +710,8 @@ export async function governStep({
       audit,
       stage,
       unenforceable,
+      // The host's own names for this call: see `ApplyFailurePostureInput.hostCall`.
+      hostCall: { tool: toolName, invocationId: invocationIdOrNull(hookEventName, entry, payload) },
     });
     // A deny here cannot be rendered, and this host's stop does not withhold,
     // so the stop carries the reasoning that says the output was delivered.
